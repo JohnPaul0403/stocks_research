@@ -41,8 +41,8 @@ class StockKalmanFilter:
     
     def predict(self, x_new, column: str='MES'):
         for t in range(len(x_new)):
-            self.kf.observation_matrices = np.array([[1, -x_new[column].iloc[t]]])
-            observed_spread = x_new[t][0] * self.state_means[-1][0] + self.state_means[-1][1]
+            self.kf.observation_matrices = np.array([[1, -x_new[column][t]]])
+            observed_spread = x_new[column][t] * self.state_means[-1][0] + self.state_means[-1][1]
             state_mean, state_covariance = self.kf.filter_update(
                 self.state_means[-1],
                 self.state_covariances[-1],
@@ -53,6 +53,6 @@ class StockKalmanFilter:
         self.filtered_state_means.append(state_mean)
         self.filtered_state_covariances.append(state_covariance)
         alpha, beta = state_mean
-        pred = x_new[column] * alpha + beta
+        pred = x_new[column][0] * alpha + beta
         state_means_pred = {'alpha': alpha, 'beta': beta, 'pred': pred}
         return state_means_pred

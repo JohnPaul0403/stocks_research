@@ -1,5 +1,5 @@
 import backtrader as bt
-from ..utils import RollingZ
+from utils import RollingZ
 from datetime import time
 import numpy as np
 
@@ -23,16 +23,14 @@ class KalmanSpreadStrategy(bt.Strategy):
     )
 
     def __init__(self):
-        self.rolling_z = RollingZ(self.p.window)
+        self.rollz = RollingZ(self.p.window)
         self.spread = self.p.spread
         self.mnq = self.datas[1]
         self.mes = self.datas[0]
         self.kf_model = self.p.kf_model
 
-        # Rolling z-score of the spread
-        self.rollz = RollingZ(self.p.lookback)
         # Adding the spread of past bars
-        for spread in self.spread.get(size=self.p.lookback):
+        for spread in self.spread:
             self.rollz.push(spread)
 
         self.z = 0.0
@@ -40,31 +38,6 @@ class KalmanSpreadStrategy(bt.Strategy):
         self.beta = 0.0
         self.posdir = 0 # +1 long spread, -1 short spread, 0 flat
         self.bars_in_trade = 0
-
-    def in_rth(self):
-        if not self.p.use_rth:
-            return True
-        dt = self.datas[0].datetime.datetime(0)
-        cur_t = dt.time()
-        # Inside session?
-        if not (self.p.rth_start <= cur_t <= self.p.rth_end):
-            return False
-        # Skip open window
-        open_cut = (self.p.rth_start.hour, self.p.rth_start.minute + self.p.skip_open_min)
-        if cur_t < time(open_cut[0], open_cut[1] % 60):
-            return False
-        # Skip close window
-        end_hour = self.p.rth_end.hour
-        end_min = self.p.rth_end.minute
-        close_cut_minute = (end_min - self.p.skip_close_min)
-        if close_cut_minute < 0:
-            close_cut_hour = end_hour - 1
-            close_cut_minute += 60
-        else:
-            close_cut_hour = end_hour
-        if cur_t >= time(close_cut_hour, close_cut_minute):
-            return False
-        return True
     
     def current_mid(self, data):
         # If you have bid/ask, use mid; otherwise close is our proxy
@@ -90,64 +63,75 @@ class KalmanSpreadStrategy(bt.Strategy):
         self.bars_in_trade = 0
 
     def next(self):
-        if not self.in_rth():
-            if self.posdir != 0:
-                self.close_all()
-            return
-
         price_mes = self.current_mid(self.mes)
         price_mnq = self.current_mid(self.mnq)
 
-        if any(np.isnan([price_mes, price_mnq])):
+        if np.isnan(price_mes) or np.isnan(price_mnq):
             return
-        
-        beta, alpha, _ = self.kf_model.predict(
-            x_new={ 'MES': self.mes.get(size=1) },
+
+        # Get the model parameters for the next candle
+        data = self.kf_model.predict(
+            x_new={ 'MES': np.array([price_mes]) },
             column='MES'
         )
-        self.alpha = alpha
-        self.beta = beta
+        self.alpha = data['alpha']
+        self.beta = data['beta']
 
         # Spread and z-score
-        spread = price_mnq - (alpha + beta * price_mes)
+        spread = price_mnq - (self.alpha + self.beta * price_mes)
         self.spread = spread
         self.rollz.push(spread)
         self.z = self.rollz.z(spread) if self.rollz.ready() else 0.0
 
         # Trading logic
-        if self.posdir == 0:
-            # Not in trade
-            if self.rollz.ready():
-                if self.z >= self.p.entry_z:
-                    # Short spread: -MNQ + beta*MES
-                    w_mnq, w_mes = self.target_weights(posdir=-1, beta=beta)
-                    self.order_target_percent(self.mnq, target=w_mnq)
-                    self.order_target_percent(self.mes, target=w_mes)
-                    self.posdir = -1
-                    self.bars_in_trade = 0
-                    self.log(f'ENTER SHORT SPREAD z={self.z:.2f} beta={beta:.3f}')
-                elif self.z <= -self.p.entry_z:
-                    # Long spread: +MNQ - beta*MES
-                    w_mnq, w_mes = self.target_weights(posdir=+1, beta=beta)
-                    self.order_target_percent(self.mnq, target=w_mnq)
-                    self.order_target_percent(self.mes, target=w_mes)
-                    self.posdir = +1
-                    self.bars_in_trade = 0
-                    self.log(f'ENTER LONG SPREAD z={self.z:.2f} beta={beta:.3f}')
-        else:
+        if self.posdir != 0:
             # In a trade -> manage exits / time stop
             self.bars_in_trade += 1
             exit_band = (abs(self.z) <= self.p.exit_z)
             time_stop = (self.bars_in_trade >= self.p.max_hold)
+
+            # Exit logic for the trade
             if exit_band or time_stop:
                 self.close_all()
-                self.log(f'EXIT SPREAD z={self.z:.2f} hold={self.bars_in_trade}')
+                self.log(f'EXIT SPREAD price_mes={price_mes} price={price_mnq} z={self.z:.2f} hold={self.bars_in_trade}')
+                self.log(f'Portfolio Value: {self.broker.getvalue():.2f} | Cash: {self.broker.getcash():.2f}')
+                return
 
-            else:
-                # Maintain hedge ratio sizing while in trade
-                w_mnq, w_mes = self.target_weights(posdir=self.posdir, beta=beta)
-                self.order_target_percent(self.mnq, target=w_mnq)
-                self.order_target_percent(self.mes, target=w_mes)
+            # Maintain hedge ratio sizing while in trade
+            w_mnq, w_mes = self.target_weights(posdir=self.posdir, beta=self.beta)
+            w_mnq = np.nan_to_num(w_mnq)
+            w_mes = np.nan_to_num(w_mes)
+            self.order_target_percent(self.mnq, target=w_mnq)
+            self.order_target_percent(self.mes, target=w_mes)
+
+            return
+
+        # Not in trade
+        if not self.rollz.ready():
+            return
+            
+        if self.z >= self.p.entry_z:
+            # Short spread: -MNQ + beta*MES
+            w_mnq, w_mes = self.target_weights(posdir=-1, beta=self.beta)
+            w_mnq = np.nan_to_num(w_mnq)
+            w_mes = np.nan_to_num(w_mes)
+            self.order_target_percent(self.mnq, target=w_mnq)
+            self.order_target_percent(self.mes, target=w_mes)
+            self.posdir = -1
+            self.bars_in_trade = 0
+            self.log(f'ENTER SHORT SPREAD price_mes={price_mes} price={price_mnq} z={self.z:.2f} beta={self.beta:.3f}')
+            self.log(f'Portfolio Value: {self.broker.getvalue():.2f} | Cash: {self.broker.getcash():.2f}')
+        elif self.z <= -self.p.entry_z:
+            # Long spread: +MNQ - beta*MES
+            w_mnq, w_mes = self.target_weights(posdir=+1, beta=self.beta)
+            w_mnq = np.nan_to_num(w_mnq)
+            w_mes = np.nan_to_num(w_mes)
+            self.order_target_percent(self.mnq, target=w_mnq)
+            self.order_target_percent(self.mes, target=w_mes)
+            self.posdir = +1
+            self.bars_in_trade = 0
+            self.log(f'ENTER LONG SPREAD price_mes={price_mes} price={price_mnq} z={self.z:.2f} beta={self.beta:.3f}')
+            self.log(f'Portfolio Value: {self.broker.getvalue():.2f} | Cash: {self.broker.getcash():.2f}')
 
     def log(self, txt, dt=None):
         """Logging function for this strategy"""
