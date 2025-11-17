@@ -1,0 +1,10 @@
+numpy 
+pandas 
+matplotlib 
+seaborn 
+torch 
+torch-vision 
+alpaca-py 
+joblib
+python-dotenv
+nest_asyncio
