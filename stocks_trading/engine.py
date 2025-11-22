@@ -1,92 +1,116 @@
-from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import (
-    MarketOrderRequest,
-)
-from alpaca.trading.enums import (
-    OrderSide,
-    OrderType,
-    TimeInForce
-)
-from dotenv import load_dotenv
-import os
+import asyncio
+import numpy as np
+from .config import SYMBOLS, ENTRY_THRESHOLD, EXIT_THRESHOLD, STOP_LOSS_THRESHOLD
+from .strategy.kalman import SignalGenerator
+from .execution import ExecutionHandler
+from .stream import DataStream
+from .utils.logger import setup_logger
 
-import nest_asyncio
-nest_asyncio.apply()
+logger = setup_logger("trading_engine")
 
-load_dotenv()
-API_KEY = os.getenv("API_KEY")
-SECRET_KEY = os.getenv("SECRET_KEY")
-PAPER = True # Change for live trading
-
-# Non-changable variables
-trade_api_url = None
-trade_api_wss = None
-data_api_url = None
-stream_data_wss = None
-
-class Engine:
-    def __init__(self, symbols: list[str]):
-        """Pairs Trading engine"""
-        # Trading Client
-        self.trade_client = TradingClient(
-            api_key=API_KEY, 
-            secret_key=SECRET_KEY, 
-            paper=PAPER, 
-            url_override=trade_api_url
-        )
-        self.symbols = symbols
-        self.quantity_a = None
-        self.quantity_b = None
-
-    def make_order_long(self, quantity, beta):
-        quantity_b = abs(quantity*beta)
-        self.quantity_a = quantity
-        self.quantity_b = quantity_b
-        req_a = MarketOrderRequest(
-            symbol = self.symbols[0],
-            qty = self.quantity_a,
-            side = OrderSide.BUY,
-            type = OrderType.MARKET,
-            time_in_force = TimeInForce.DAY,
-        )
-
-        req_b = MarketOrderRequest(
-            symbol = self.symbols[1],
-            qty = self.quantity_b,
-            side = OrderSide.SELL,
-            type = OrderType.MARKET,
-            time_in_force = TimeInForce.DAY,
-        )
-
-        try:
-            resp_a = self.trade_client.submit_order(req_a)
-            resp_b = self.trade_client.submit_order(req_b)
-
-            return {"status": "200", "resp_a": resp_a, "resp_b": resp_b}
-        except Exception as e:
-            return {"error": "500", "message": e}
+class TradingEngine:
+    def __init__(self):
+        self.symbols = SYMBOLS
+        self.lead_symbol = SYMBOLS[0]
+        self.follower_symbol = SYMBOLS[1]
         
-    def flat(self):
-        req_a = MarketOrderRequest(
-            symbol = self.symbols[0],
-            qty = self.quantity_a,
-            side = OrderSide.SELL,
-            type = OrderType.MARKET,
-            time_in_force = TimeInForce.DAY,
+        self.signal_generator = SignalGenerator(
+            entry_threshold=ENTRY_THRESHOLD,
+            exit_threshold=EXIT_THRESHOLD
         )
+        self.execution = ExecutionHandler()
+        self.stream = DataStream(self.on_bar)
+        
+        self.prev_prices = {sym: None for sym in self.symbols}
+        self.current_position = None  # 'LONG', 'SHORT', or None
 
-        req_b = MarketOrderRequest(
-            symbol = self.symbols[1],
-            qty = self.quantity_b,
-            side = OrderSide.BUY,
-            type = OrderType.MARKET,
-            time_in_force = TimeInForce.DAY,
-        )
-
+    async def on_bar(self, bars):
+        """
+        Callback when new bars are received for both symbols.
+        """
         try:
-            resp_a = self.trade_client.submit_order(req_a)
-            resp_b = self.trade_client.submit_order(req_b)
-
-            return {"status": "200", "resp_a": resp_a, "resp_b": resp_b}
+            # Extract close prices
+            prices = {sym: bars[sym].close for sym in self.symbols}
+            
+            # Calculate returns
+            returns = {}
+            for sym in self.symbols:
+                if self.prev_prices[sym] is None:
+                    self.prev_prices[sym] = prices[sym]
+                    return  # Need at least two data points
+                
+                # Log return: ln(Pt / Pt-1)
+                returns[sym] = np.log(prices[sym] / self.prev_prices[sym])
+                self.prev_prices[sym] = prices[sym]
+            
+            # Generate signal
+            # Strategy expects: x (lead), y (follower)
+            x_ret = returns[self.lead_symbol]
+            y_ret = returns[self.follower_symbol]
+            
+            signal, metadata = self.signal_generator.on_bar(x_ret, y_ret)
+            
+            if signal:
+                logger.info(f"Signal: {signal} | Z-Score: {metadata.get('z_score', 0):.4f} | Spread: {metadata.get('spread', 0):.6f}")
+                await self.execute_signal(signal)
+                
         except Exception as e:
-            return {"error": "500", "message": e}
+            logger.error(f"Error in on_bar: {e}")
+
+    async def execute_signal(self, signal):
+        """
+        Execute orders based on signal.
+        LONG: Buy Follower, Sell Lead (Betting on spread narrowing if Spread = Y - beta*X is low)
+              Wait, if Z < -2, Spread is too low. We expect Spread to increase.
+              Spread = Y - beta*X. To increase spread, Y should go up, X should go down.
+              So Buy Y (Follower), Sell X (Lead).
+        SHORT: Sell Follower, Buy Lead (Betting on spread narrowing if Spread is high)
+               Z > 2. Spread is too high. Expect decrease.
+               Sell Y, Buy X.
+        FLAT: Close positions.
+        """
+        if signal == self.current_position:
+            return
+
+        logger.info(f"Executing {signal} (Current: {self.current_position})")
+        
+        # Close existing positions first (simple mode)
+        if self.current_position:
+            self.execution.close_all_positions()
+            
+        if signal == "FLAT":
+            self.current_position = None
+            return
+
+        # Calculate quantities (simplified for MVP: fixed dollar amount)
+        # In production, use beta to hedge: Qty_Y = 1, Qty_X = beta * Price_Y / Price_X
+        # For now, let's just trade equal dollar amounts for simplicity or fixed qty
+        # Let's use a fixed notional amount, e.g., $10,000
+        notional = 10000
+        
+        # We need current prices to calculate qty. 
+        # We have them in prev_prices (which are actually current now)
+        price_lead = self.prev_prices[self.lead_symbol]
+        price_follower = self.prev_prices[self.follower_symbol]
+        
+        qty_lead = int(notional / price_lead)
+        qty_follower = int(notional / price_follower)
+        
+        if signal == "LONG":
+            # Buy Follower, Sell Lead
+            self.execution.submit_order(self.follower_symbol, qty_follower, "buy")
+            self.execution.submit_order(self.lead_symbol, qty_lead, "sell")
+            self.current_position = "LONG"
+            
+        elif signal == "SHORT":
+            # Sell Follower, Buy Lead
+            self.execution.submit_order(self.follower_symbol, qty_follower, "sell")
+            self.execution.submit_order(self.lead_symbol, qty_lead, "buy")
+            self.current_position = "SHORT"
+
+    def run(self):
+        """
+        Start the trading engine.
+        """
+        logger.info("Starting Trading Engine...")
+        self.stream.start()
